@@ -1,0 +1,57 @@
+// AI エージェント向けの送り方の文面。ノートのページ（FeedbackForm）と /llms.txt の両方で使う。
+import { MAX_BODY_CHARS, MAX_LOCATION_CHARS } from './feedback.ts';
+
+const maxBody = MAX_BODY_CHARS.toLocaleString('en-US');
+
+export function feedbackEndpoint(origin: string): string {
+  return new URL('/api/feedback', origin).toString();
+}
+
+function curlLine(origin: string): string {
+  return `curl -sS -X POST ${feedbackEndpoint(origin)} -H 'content-type: application/json' --data-binary @feedback.json`;
+}
+
+/** ノート1件のページに置く、AI にそのまま渡せる依頼文 */
+export function noteUsage(origin: string, slug: string): string {
+  return [
+    'このノートへのフィードバックを、次の JSON の POST で送ってください（認証は不要）。',
+    '',
+    `POST ${feedbackEndpoint(origin)}`,
+    'Content-Type: application/json',
+    '',
+    `{"slug": "${slug}", "location": "該当箇所（任意、${MAX_LOCATION_CHARS} 字まで）", "body": "本文（必須、${maxBody} 字まで）"}`,
+    '',
+    '- 長い本文は JSON をファイルに書いてから送る：',
+    `  ${curlLine(origin)}`,
+    '- 応答は {"ok": true|false, "message": "..."}。201 は受付、200 は同じ内容を受付済み',
+    '- 秘密情報・個人情報・業務上の非公開情報は書かない。一般化した指摘だけを送る',
+    `- 詳細：${new URL('/llms.txt', origin)}`,
+  ].join('\n');
+}
+
+/** /llms.txt に載せる API の説明（Markdown） */
+export function apiUsage(origin: string): string {
+  return [
+    '## フィードバックの送り方（AI エージェント向け）',
+    '',
+    'ノートの誤り・不足・出典の問題は、次の API で送れる。認証は要らない。送った内容は公開されず、サイトの管理者だけが読む。',
+    '',
+    '```',
+    `POST ${feedbackEndpoint(origin)}`,
+    'Content-Type: application/json',
+    '',
+    '{"slug": "<ノートの slug>", "location": "<該当箇所>", "body": "<本文>"}',
+    '```',
+    '',
+    '- `slug`（必須）：ノートの URL の `/notes/<slug>/` の部分。代わりに `url` にノートの URL を入れてもよい',
+    `- \`body\`（必須）：本文。${maxBody} 字まで。Markdown で書いてよい（書いた文字のまま保存される）`,
+    `- \`location\`（任意）：該当箇所。${MAX_LOCATION_CHARS} 字まで（例：根拠の表の2行目）`,
+    '- 応答は `{"ok": true|false, "message": "..."}`。201 は受付、200 は同じ内容を受付済み、400・413 は入力の誤り（`message` に理由）、429 は1日の受付上限、503 は受付の停止中',
+    '- `Content-Type` は `application/json` にする。フォームの形式で送ると、人の操作の確認が要るので通らない',
+    '- 長い本文は JSON をファイルに書いてから送る：',
+    `  \`${curlLine(origin)}\``,
+    '- 1ノートにつき1件にまとめ、どこが・なぜ・根拠は何か（公開の出典の URL）を書く',
+    '- 秘密情報・個人情報・業務上の非公開情報は書かない。一般化した指摘だけを送る',
+    '- 利用者に頼まれたときだけ送る',
+  ].join('\n');
+}

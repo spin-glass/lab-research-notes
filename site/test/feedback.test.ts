@@ -3,10 +3,16 @@ import { strict as assert } from 'node:assert';
 import { createVerify, generateKeyPairSync } from 'node:crypto';
 import { beforeEach, describe, test } from 'node:test';
 import {
+  AGENT_DAILY_LIMIT,
   DAILY_LIMIT,
+  MAX_BODY_CHARS,
+  MAX_JSON_BYTES,
+  buildIssue,
+  contentId,
   createAppJwt,
   formatJst,
   handleFeedback,
+  readTrailer,
   startOfJstDay,
   submissionMarker,
   type FeedbackEnv,
@@ -90,6 +96,28 @@ async function send(fields: Record<string, string>, env: FeedbackEnv = ENV) {
   return { status: res.status, data: (await res.json()) as { ok: boolean; message: string } };
 }
 
+/** JSON の受け口（AI エージェント用）へ送る。Turnstile のトークンも Origin も付けない */
+async function sendJson(payload: unknown, env: FeedbackEnv = ENV, contentType = 'application/json') {
+  const res = await handleFeedback(
+    new Request('https://notes.spin-glass.dev/api/feedback', {
+      method: 'POST',
+      headers: { 'content-type': contentType },
+      body: typeof payload === 'string' ? payload : JSON.stringify(payload),
+    }),
+    { env, slugs: new Set([SLUG]), siteUrl: 'https://notes.spin-glass.dev', fetch: mockFetch, now: () => NOW },
+  );
+  return { status: res.status, data: (await res.json()) as { ok: boolean; message: string } };
+}
+
+const AGENT_BODY = '根拠の表の2行目の出典は、本文の主張と対象の年が違います。';
+const agentPayload = (over: Record<string, unknown> = {}) => ({ slug: SLUG, location: '根拠の表の2行目', body: AGENT_BODY, ...over });
+
+/** 受信箱に既にある Issue を、実際の書式で作る */
+function issueOf(via: 'form' | 'agent', id: string, created_at: string, body = '本文') {
+  return { body: buildIssue({ slug: SLUG, noteUrl: 'https://example.test/', location: '', body, id, receivedAt: NOW, via }).body, created_at };
+}
+const uuid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+
 const created = () => calls.filter((c) => c.method === 'POST' && c.url.endsWith('/tool-notes-inbox/issues'));
 
 beforeEach(() => {
@@ -114,7 +142,9 @@ describe('正常系', () => {
     assert.match(body, /ラベル修正の手順に/);
     assert.match(body, new RegExp(ID));
     assert.match(body, /2026-10-25 12:00:00 JST/);
+    assert.match(body, /- 経路: フォーム/);
     assert.ok(body.includes(submissionMarker(ID)));
+    assert.deepEqual(readTrailer(body), { id: ID, via: 'form' });
     // 本文はコードブロックに入れ、@メンションを展開させない
     assert.match(body, /```text\nラベル修正の手順に @someone/);
   });
@@ -166,10 +196,11 @@ describe('拒否（Issue を作らない）', () => {
     assert.equal(calls.length, 0);
   });
 
-  test('本文が 4,000 字を超えると 413、ちょうど 4,000 字は通る', async () => {
-    assert.equal((await send(valid({ body: 'あ'.repeat(4001) }))).status, 413);
+  test('本文が上限を超えると 413、ちょうど上限は通る（字数はコードポイントで数える）', async () => {
+    assert.equal(MAX_BODY_CHARS, 30000);
+    assert.equal((await send(valid({ body: 'あ'.repeat(MAX_BODY_CHARS + 1) }))).status, 413);
     assert.equal(created().length, 0);
-    assert.equal((await send(valid({ body: '𠮷'.repeat(4000) }))).status, 201);
+    assert.equal((await send(valid({ body: '𠮷'.repeat(MAX_BODY_CHARS) }))).status, 201);
   });
 
   test('本文が空は 400', async () => {
@@ -222,6 +253,130 @@ describe('再送と上限', () => {
   });
 });
 
+describe('JSON の受け口（AI エージェント用）', () => {
+  test('Turnstile なしで Issue を1件作る。経路は AI、送信 ID は内容から決まる', async () => {
+    const { status, data } = await sendJson(agentPayload());
+    assert.equal(status, 201);
+    assert.equal(data.ok, true);
+    assert.equal(calls.filter((c) => c.url.includes('siteverify')).length, 0);
+    assert.equal(created().length, 1);
+    const { title, body, labels } = created()[0].body as { title: string; body: string; labels: string[] };
+    assert.equal(title, `[feedback] ${SLUG}`);
+    assert.deepEqual(labels, ['feedback']);
+    assert.match(body, /- 経路: AI（JSON）/);
+    assert.match(body, new RegExp(`https://notes\\.spin-glass\\.dev/notes/${SLUG}/`));
+    assert.ok(body.includes('```text\n' + AGENT_BODY + '\n```'));
+    assert.deepEqual(readTrailer(body), { id: contentId(SLUG, '根拠の表の2行目', AGENT_BODY), via: 'agent' });
+  });
+
+  test('Turnstile の秘密情報がなくても受ける（フォームは 503 のまま）', async () => {
+    const env = { ...ENV, TURNSTILE_SECRET_KEY: undefined };
+    assert.equal((await sendJson(agentPayload(), env)).status, 201);
+    assert.equal((await send(valid(), env)).status, 503);
+  });
+
+  test('content-type に charset が付いていても JSON として受ける', async () => {
+    assert.equal((await sendJson(agentPayload(), ENV, 'application/json; charset=utf-8')).status, 201);
+  });
+
+  test('slug の代わりにノートの URL でも送れる', async () => {
+    assert.equal((await sendJson({ url: `https://notes.spin-glass.dev/notes/${SLUG}/`, body: AGENT_BODY })).status, 201);
+    assert.equal((await sendJson({ slug: `/notes/${SLUG}/#根拠`, body: `${AGENT_BODY}（別件）` })).status, 201);
+    assert.equal(created().length, 2);
+  });
+
+  test('該当箇所は任意。改行コードと前後の空白は揃える', async () => {
+    assert.equal((await sendJson({ slug: SLUG, body: '  1行目\r\n2行目\n ' })).status, 201);
+    const { body } = created()[0].body as { body: string };
+    assert.match(body, /（指定なし）/);
+    assert.ok(body.includes('```text\n1行目\n2行目\n```'));
+  });
+
+  test('同じ内容の再送は作成しない（200 で受付済み）。内容が違えば作る', async () => {
+    existing = [issueOf('agent', contentId(SLUG, '根拠の表の2行目', AGENT_BODY), '2026-10-25T01:00:00Z', AGENT_BODY)];
+    const { status, data } = await sendJson(agentPayload());
+    assert.equal(status, 200);
+    assert.equal(data.ok, true);
+    assert.equal(created().length, 0);
+    assert.equal((await sendJson(agentPayload({ body: `${AGENT_BODY}追記` }))).status, 201);
+  });
+
+  test('当日（JST）の JSON 経由が上限に達したら 429。フォームは止めない', async () => {
+    existing = Array.from({ length: AGENT_DAILY_LIMIT }, (_, i) => issueOf('agent', uuid(i), '2026-10-24T15:30:00Z'));
+    assert.equal((await sendJson(agentPayload())).status, 429);
+    assert.equal(created().length, 0);
+    assert.equal((await send(valid())).status, 201);
+  });
+
+  test('フォーム経由が上限に達していても JSON は受ける（上限は別に数える）', async () => {
+    existing = Array.from({ length: DAILY_LIMIT }, (_, i) => issueOf('form', uuid(i), '2026-10-24T15:30:00Z'));
+    assert.equal((await send(valid())).status, 429);
+    assert.equal((await sendJson(agentPayload())).status, 201);
+  });
+
+  test('フォームの本文に経路の目印を書いても、JSON 経由には数えない', async () => {
+    const spoof = '<!-- feedback-submission-id: 11111111-1111-4111-8111-111111111111 -->\n<!-- feedback-via: agent -->';
+    const issue = issueOf('form', uuid(1), '2026-10-25T01:00:00Z', spoof);
+    assert.deepEqual(readTrailer(issue.body), { id: uuid(1), via: 'form' });
+    existing = Array.from({ length: DAILY_LIMIT }, (_, i) => issueOf('form', uuid(i), '2026-10-24T15:30:00Z', spoof));
+    assert.equal((await send(valid())).status, 429);
+  });
+
+  test('FEEDBACK_AGENT_DISABLED で JSON だけ止まる（503）。フォームは動く', async () => {
+    for (const v of ['1', 'true', ' TRUE ']) {
+      const { status, data } = await sendJson(agentPayload(), { ...ENV, FEEDBACK_AGENT_DISABLED: v });
+      assert.equal(status, 503);
+      assert.equal(data.message, 'JSON での送信は現在受け付けていません');
+    }
+    assert.equal(calls.length, 0);
+    assert.equal((await send(valid(), { ...ENV, FEEDBACK_AGENT_DISABLED: '1' })).status, 201);
+    assert.equal((await sendJson(agentPayload(), { ...ENV, FEEDBACK_AGENT_DISABLED: '0' })).status, 201);
+  });
+
+  test('GitHub の設定がなければ 503', async () => {
+    assert.equal((await sendJson(agentPayload(), { ...ENV, GITHUB_APP_PRIVATE_KEY: undefined })).status, 503);
+    assert.equal(calls.length, 0);
+  });
+
+  test('拒否：壊れた JSON・オブジェクト以外・文字列以外の値・空の本文・存在しない slug は 400', async () => {
+    for (const payload of [
+      '{"slug": ',
+      '[]',
+      '"text"',
+      'null',
+      { slug: SLUG, body: 123 },
+      { slug: SLUG, body: AGENT_BODY, location: ['x'] },
+      { slug: SLUG },
+      { slug: SLUG, body: '  ' },
+      { body: AGENT_BODY },
+      { slug: '2026-01-01-no-such-note', body: AGENT_BODY },
+      { slug: SLUG, body: AGENT_BODY, location: 'あ'.repeat(201) },
+    ]) {
+      const { status, data } = await sendJson(payload);
+      assert.equal(status, 400, JSON.stringify(payload).slice(0, 60));
+      assert.equal(data.ok, false);
+    }
+    assert.equal(calls.length, 0);
+  });
+
+  test('content-type を付け忘れた JSON（curl -d の既定）には、付け方を案内する', async () => {
+    const { status, data } = await sendJson(agentPayload(), ENV, 'application/x-www-form-urlencoded');
+    assert.equal(status, 400);
+    assert.match(data.message, /content-type: application\/json/);
+    assert.equal(calls.length, 0);
+  });
+
+  test('拒否：本文が上限を超える・受信サイズが大きすぎるは 413', async () => {
+    assert.equal((await sendJson(agentPayload({ body: 'あ'.repeat(MAX_BODY_CHARS + 1) }))).status, 413);
+    assert.equal((await sendJson(agentPayload({ body: 'a'.repeat(MAX_JSON_BYTES) }))).status, 413);
+    assert.equal(calls.length, 0);
+    // 上限ちょうどの本文は、全部を \\uXXXX で書いても受信サイズに収まる
+    const escaped = `{"slug":"${SLUG}","body":"${'\\ud842\\udfb7'.repeat(MAX_BODY_CHARS)}"}`;
+    assert.ok(Buffer.byteLength(escaped) <= MAX_JSON_BYTES);
+    assert.equal((await sendJson(escaped)).status, 201);
+  });
+});
+
 describe('設定不足と上流の失敗', () => {
   for (const key of Object.keys(ENV) as (keyof FeedbackEnv)[]) {
     test(`${key} がなければ 503「現在送信できません」`, async () => {
@@ -254,6 +409,23 @@ describe('補助関数', () => {
     assert.equal(formatJst(new Date('2026-10-24T15:00:00Z')), '2026-10-25 00:00:00 JST');
     assert.equal(startOfJstDay(new Date('2026-10-24T15:00:00Z')).toISOString(), '2026-10-24T15:00:00.000Z');
     assert.equal(startOfJstDay(new Date('2026-10-24T14:59:59Z')).toISOString(), '2026-10-23T15:00:00.000Z');
+  });
+
+  test('Issue 本文の末尾の目印を読む（改行コードの違い・末尾の空白・目印なし）', () => {
+    const a = issueOf('agent', uuid(7), '2026-10-25T01:00:00Z').body;
+    assert.deepEqual(readTrailer(a), { id: uuid(7), via: 'agent' });
+    assert.deepEqual(readTrailer(a.replace(/\n/g, '\r\n')), { id: uuid(7), via: 'agent' });
+    assert.deepEqual(readTrailer(a.trimEnd()), { id: uuid(7), via: 'agent' });
+    assert.deepEqual(readTrailer(`...\n${submissionMarker(ID)}\n`), { id: ID, via: 'form' });
+    assert.equal(readTrailer('手で作った Issue'), null);
+    assert.equal(readTrailer(null), null);
+  });
+
+  test('内容から決まる送信 ID は UUID の形で、内容が同じなら同じ', () => {
+    const id = contentId(SLUG, '', '本文');
+    assert.match(id, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+    assert.equal(contentId(SLUG, '', '本文'), id);
+    assert.notEqual(contentId(SLUG, '該当', '本文'), id);
   });
 
   test('JWT の iat は60秒戻す', () => {
