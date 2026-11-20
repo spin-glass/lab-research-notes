@@ -30,9 +30,22 @@ sources:
 
 - 日本語×画像のラベル精度、スループット、1枚あたり費用は未実測。
 
+## 追記 2026-11-20
+
+複数のタスクに対応した VLM（PaliGemma 型）に、分類の精度に効く使い方があるかを足す。結論は変えない。
+
+- PaliGemma は、微調整して使う土台として作られている。指示に従う学習はしておらず、論文は事前学習の狙いを「そのまま使えるモデルではない」と書き、転移の評価はすべて全パラメータを微調整した結果。ゼロショットで聞く使い方が弱いのは設計どおり。微調整に要る量は、大半のタスクで4,000例あれば全データを使ったときの点の10%以内、256例で20%以内（少数例では seed によるぶれが大きいタスクがある）。画像エンコーダは SigLIP-So400m。
+- 分類のラベルで微調整した VLM と、同じ画像エンコーダに線形ヘッドを付けたものの差は −1.1〜+1.5 ポイント（NeurIPS 2024 の論文の表。ImageNet で LLaVA-1.5-7B 85.7・CLIP-L 85.2、BLIP-2 88.0・EVA-G 86.5）。LLM 側まで LoRA で学習した設定は、ImageNet で損失が跳ねて結果が出ていない。線形ヘッドの分類器がすでに同系統のエンコーダを使っていれば、微調整した VLM を足しても誤り方が似る可能性がある（未検証）。
+- 複数のタスクを同時に学習させたことが分類に効いた報告は、見つかった範囲で1件。結核の胸部 X 線1,149枚で、PaliGemma を診断・報告文・質問応答・検出・領域分割の5タスクで同時に微調整すると、診断の正解率が90.32%、診断だけの微調整は85.48%（PaliGemma-CXR）。検出・領域の教師データがあることが前提で、評価は全体の約1割。
+- 検出・領域の出力は、推論時の特徴としてではなく、学習時の補助の教師として上位解法に出てくる（位置が決め手になる課題）。文字読み取りの結果は、文字がクラスを決める画像で効く。組み合わせ方ごとの事例と数値は 2026-11-20「VLM・LLMを識別モデルに組み合わせて精度が上がった形と上がらなかった形」。
+- 未確認：PaliGemma の論文はページの前半だけを確認した。確認できた範囲の転移先（説明文・質問応答・領域分割・動画）に、単純な画像分類の結果は載っていない。PaliGemma 型を画像分類に使った Kaggle の上位解法は見つかっていない。
+
 ## 出典
 
 - Why are Visually-Grounded Language Models Bad at Image Classification?: https://arxiv.org/abs/2405.18415
 - Gemma 4 のモデルカード（Google、Hugging Face）: https://huggingface.co/google/gemma-4-31B
 - Gemma 4 の画像の扱い（Google 公式）: https://ai.google.dev/gemma/docs/capabilities/vision
 - End-to-end guide: Fine-tuning and serving Gemma 4 on Vertex AI: https://discuss.google.dev/t/end-to-end-guide-fine-tuning-and-serving-gemma-4-on-vertex-ai/345865
+- PaliGemma の論文（arXiv 2407.07726）: https://arxiv.org/html/2407.07726v2 ／ 要旨: https://arxiv.org/abs/2407.07726
+- Why are Visually-Grounded Language Models Bad at Image Classification?（NeurIPS 2024 の論文）: https://proceedings.neurips.cc/paper_files/paper/2024/file/5c7024041be305c94d7311cfcc53d93e-Paper-Conference.pdf
+- PaliGemma-CXR: A Multi-task Multimodal Model for TB Chest X-ray Interpretation: https://arxiv.org/html/2503.00171v1
