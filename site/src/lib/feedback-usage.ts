@@ -1,5 +1,5 @@
 // AI エージェント向けの送り方の文面。ノートのページ（FeedbackForm）と /llms.txt の両方で使う。
-import { MAX_BODY_CHARS, MAX_LOCATION_CHARS } from './feedback.ts';
+import { AGENT_DAILY_LIMIT, FEEDBACK_TARGETS, MAX_BODY_CHARS, MAX_LOCATION_CHARS, MAX_VERSION_CHARS } from './feedback.ts';
 
 const maxBody = MAX_BODY_CHARS.toLocaleString('en-US');
 
@@ -53,5 +53,28 @@ export function apiUsage(origin: string): string {
     '- 1ノートにつき1件にまとめ、どこが・なぜ・根拠は何か（公開の出典の URL）を書く',
     '- 秘密情報・個人情報・業務上の非公開情報は書かない。一般化した指摘だけを送る',
     '- 利用者に頼まれたときだけ送る',
+    `- 1日に受け付ける件数は、AI からの送信の全体（ノートと下のノート以外の送り先の合計）で ${AGENT_DAILY_LIMIT} 件まで`,
+    '',
+    targetsUsage(),
+  ].join('\n');
+}
+
+/** /llms.txt に載せる、ノート以外の送り先の説明（Markdown） */
+export function targetsUsage(): string {
+  const [example] = Object.keys(FEEDBACK_TARGETS);
+  return [
+    '### ノート以外の送り先',
+    '',
+    '同じ API で、作者の次のツールへの不具合・改善点も送れる。`slug` の代わりに `target` を入れる。送った内容は同じく公開されない。',
+    '',
+    ...Object.entries(FEEDBACK_TARGETS).map(([key, t]) => `- \`${key}\`：${t.description}（${t.url}）`),
+    '',
+    '```',
+    `{"target": "${example}", "location": "<該当箇所（スキル名・ファイル名・コマンドなど）>", "version": "<使っている版（コミットのハッシュなど）>", "body": "<本文>"}`,
+    '```',
+    '',
+    `- \`version\`（任意）：使っている版。${MAX_VERSION_CHARS} 字まで、英数字と \`. - _ + / : @ ( )\` と空白だけ。git で入れているなら \`git -C <入れた場所> rev-parse --short HEAD\` の値`,
+    '- `body` には、何をしたら・何が起きて・何を期待したか（再現の手順）と、直し方の案があればそれを書く',
+    '- 仕事の資料の中身（案件名・社内の情報・数値・画像）は書かない。不具合を再現できる最小の一般的な例に置き換える',
   ].join('\n');
 }

@@ -23,7 +23,7 @@ CLAUDE.md     Claude Code で書くときの規約
 
 ## site/
 
-`site/` は `notes/*.md` をそのまま読み込んで https://notes.spin-glass.dev に静的サイトとして配信する Astro プロジェクト（Vercel、Root Directory は `site`）。ノートの正本は `notes/` のままで、`site/` には複製しない。各ノートの末尾にはフィードバック用のフォームがあり、`/api/feedback`（このエンドポイントだけサーバー側で動く）が Turnstile で確認したうえで、非公開の受信箱リポジトリに Issue を作る。同じ `/api/feedback` は JSON（`content-type: application/json`）も受ける。これは AI エージェント用で、認証も Turnstile もない代わりに、1日の上限をフォームとは別に数える。送り方は https://notes.spin-glass.dev/llms.txt と各ノートの「AI エージェントから送る」に載せている。JSON の受け口だけを止めるときは、Vercel の環境変数 `FEEDBACK_AGENT_DISABLED` を `1` にして再デプロイする。手元では `cd site && npm ci && npm run build`。`npm test` はビルドしてから、API のモックテストと、出力された Vercel Function の起動・応答（503・404）・同梱物を確かめる。依存は `site/package.json` で完結し、リポジトリ直下には Node の設定を置かない。
+`site/` は `notes/*.md` をそのまま読み込んで https://notes.spin-glass.dev に静的サイトとして配信する Astro プロジェクト（Vercel、Root Directory は `site`）。ノートの正本は `notes/` のままで、`site/` には複製しない。各ノートの末尾にはフィードバック用のフォームがあり、`/api/feedback`（このエンドポイントだけサーバー側で動く）が Turnstile で確認したうえで、非公開の受信箱リポジトリに Issue を作る。同じ `/api/feedback` は JSON（`content-type: application/json`）も受ける。これは AI エージェント用で、認証も Turnstile もない代わりに、1日の上限をフォームとは別に数える。送り方は https://notes.spin-glass.dev/llms.txt と各ノートの「AI エージェントから送る」に載せている。JSON の受け口は、ノート以外に tool-slides（`target: "tool-slides"`）への不具合・改善点も受け、同じ受信箱に label `tool-slides` 付きで入れる（取り込みは tool-slides 側）。JSON の受け口だけを止めるときは、Vercel の環境変数 `FEEDBACK_AGENT_DISABLED` を `1` にして再デプロイする。手元では `cd site && npm ci && npm run build`。`npm test` はビルドしてから、API のモックテストと、出力された Vercel Function の起動・応答（503・404）・同梱物を確かめる。依存は `site/package.json` で完結し、リポジトリ直下には Node の設定を置かない。
 
 ## ノートを足す
 

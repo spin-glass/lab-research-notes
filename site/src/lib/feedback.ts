@@ -1,14 +1,16 @@
 // /api/feedback の本体。Astro に依存させず、node --test から直接呼べるようにしている。
 //
 // 受け口は2つ。
-// - フォーム（multipart / urlencoded）：Turnstile で人の操作を確かめる
+// - フォーム（multipart / urlencoded）：Turnstile で人の操作を確かめる。送り先はノートだけ
 // - JSON（content-type: application/json）：AI エージェント用。認証も Turnstile もなく、
-//   1日の上限をフォームと別に数えることで、ここへの大量送信がフォームを止めないようにする
+//   1日の上限をフォームと別に数えることで、ここへの大量送信がフォームを止めないようにする。
+//   送り先はノートと、FEEDBACK_TARGETS に挙げたノート以外のもの（tool-slides など）
 import { createHash, createSign } from 'node:crypto';
 
 // GitHub の Issue 本文の上限（65,536 字）に、見出しとコードブロックの分を残して収まる値
 export const MAX_BODY_CHARS = 30000;
 export const MAX_LOCATION_CHARS = 200;
+export const MAX_VERSION_CHARS = 100;
 /** フォーム経由の1日（JST）の上限 */
 export const DAILY_LIMIT = 50;
 /** JSON 経由の1日（JST）の上限。フォームの上限とは別に数える */
@@ -22,6 +24,27 @@ const DAILY_LIMIT_MESSAGE = '本日の受付上限に達しました。明日以
 const ACCEPTED_MESSAGE = '送信しました（受付済み）';
 
 export type Via = 'form' | 'agent';
+
+export interface FeedbackTarget {
+  /** 送り先の説明（/llms.txt に載せる） */
+  description: string;
+  /** 送り先の公開 URL。Issue に載せ、JSON の url がこれで始まればこの送り先とみなす */
+  url: string;
+}
+
+/**
+ * ノート以外の送り先。キーが JSON の target の値で、Issue のタイトル（[feedback] <キー>）と、
+ * 受信箱のラベル（キーと同名。受信箱に先に作っておく）にも使う。ノートの slug は日付で始まるので重ならない
+ */
+export const FEEDBACK_TARGETS: Readonly<Record<string, FeedbackTarget>> = {
+  'tool-slides': {
+    description: 'Quarto のスライド作成環境と Claude Code のスキル（slides・design-doc など）',
+    url: 'https://github.com/spin-glass/tool-slides',
+  },
+};
+
+// 版は Issue に1行で載せるので、コミットのハッシュ・タグ・日付などに使う文字だけを許す（バッククォートや改行を入れさせない）
+const VERSION_RE = /^[\w.\-+/:@() ]+$/;
 
 const TURNSTILE_VERIFY_URL = 'https://challenges.cloudflare.com/turnstile/v0/siteverify';
 const GITHUB_API = 'https://api.github.com';
@@ -148,13 +171,27 @@ export function contentId(slug: string, location: string, body: string): string 
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20, 32)}`;
 }
 
-export function buildIssue(p: { slug: string; noteUrl: string; location: string; body: string; id: string; receivedAt: Date; via?: Via }) {
+export function buildIssue(p: {
+  slug: string;
+  noteUrl: string;
+  location: string;
+  body: string;
+  id: string;
+  receivedAt: Date;
+  via?: Via;
+  /** ノート以外の送り先のキー。あれば slug と noteUrl の代わりに使う */
+  target?: string;
+  version?: string;
+}) {
   const agent = p.via === 'agent';
+  const target = p.target ? FEEDBACK_TARGETS[p.target] : undefined;
+  if (p.target && !target) throw new Error(`unknown feedback target: ${p.target}`);
   return {
-    title: `[feedback] ${p.slug}`,
+    title: `[feedback] ${p.target ?? p.slug}`,
     body: [
-      `- ノート: ${p.noteUrl}`,
+      target ? `- 対象: ${p.target}（${target.url}）` : `- ノート: ${p.noteUrl}`,
       `- 経路: ${agent ? 'AI（JSON）' : 'フォーム'}`,
+      ...(p.version ? [`- 版: \`${p.version}\``] : []),
       `- 送信 ID: \`${p.id}\``,
       `- 受信日時: ${formatJst(p.receivedAt)}`,
       '',
@@ -170,7 +207,7 @@ export function buildIssue(p: { slug: string; noteUrl: string; location: string;
       ...(agent ? [AGENT_MARKER] : []),
       '',
     ].join('\n'),
-    labels: [FEEDBACK_LABEL],
+    labels: p.target ? [FEEDBACK_LABEL, p.target] : [FEEDBACK_LABEL],
   };
 }
 
@@ -264,7 +301,10 @@ async function createIssue(f: typeof fetch, token: string, c: Config, issue: Ret
 
 interface Submission {
   via: Via;
+  /** ノートの slug、またはノート以外の送り先のキー */
   slug: string;
+  target?: string;
+  version?: string;
   id: string;
   body: string;
   location: string;
@@ -298,7 +338,7 @@ async function accept(f: typeof fetch, config: Config, deps: FeedbackDeps, now: 
     return json(429, false, DAILY_LIMIT_MESSAGE);
   }
 
-  const noteUrl = new URL(`/notes/${s.slug}/`, deps.siteUrl).toString();
+  const noteUrl = s.target ? FEEDBACK_TARGETS[s.target].url : new URL(`/notes/${s.slug}/`, deps.siteUrl).toString();
   await createIssue(f, token, config, buildIssue({ ...s, noteUrl, receivedAt: now }));
   return json(201, true, '送信しました。ありがとうございます');
 }
@@ -353,6 +393,18 @@ function slugFrom(value: string): string {
   return m ? m[1] : v;
 }
 
+/** 送り先のキー（target の値）、または送り先の URL から、ノート以外の送り先のキーを引く */
+function targetFrom(value: string): string | undefined {
+  const v = value.trim().replace(/\/+$/, '');
+  if (Object.hasOwn(FEEDBACK_TARGETS, v)) return v;
+  return Object.keys(FEEDBACK_TARGETS).find((k) => {
+    const url = FEEDBACK_TARGETS[k].url;
+    return v === url || v.startsWith(`${url}/`) || v.startsWith(`${url}.git`);
+  });
+}
+
+const TARGET_NAMES = Object.keys(FEEDBACK_TARGETS).join('・');
+
 async function handleAgent(request: Request, deps: FeedbackDeps, config: Config, f: typeof fetch, now: Date): Promise<Response> {
   if (isOn(deps.env.FEEDBACK_AGENT_DISABLED)) return json(503, false, AGENT_DISABLED_MESSAGE);
 
@@ -368,7 +420,7 @@ async function handleAgent(request: Request, deps: FeedbackDeps, config: Config,
     return json(400, false, 'JSON を読み取れませんでした');
   }
   if (typeof data !== 'object' || data === null || Array.isArray(data)) {
-    return json(400, false, 'JSON のオブジェクト（slug・body・location）を送ってください');
+    return json(400, false, 'JSON のオブジェクト（slug または target・body・location）を送ってください');
   }
 
   const o = data as Record<string, unknown>;
@@ -376,19 +428,40 @@ async function handleAgent(request: Request, deps: FeedbackDeps, config: Config,
     const v = o[name];
     return v === undefined || v === null ? '' : typeof v === 'string' ? v : null;
   };
-  const slugField = text('slug');
-  const urlField = text('url');
-  const bodyField = text('body');
-  const locationField = text('location');
-  if (slugField === null || urlField === null || bodyField === null || locationField === null) {
-    return json(400, false, 'slug・url・body・location は文字列で送ってください');
+  const fields = ['slug', 'url', 'target', 'body', 'location', 'version'] as const;
+  const v = Object.fromEntries(fields.map((name) => [name, text(name)])) as Record<(typeof fields)[number], string | null>;
+  if (fields.some((name) => v[name] === null)) {
+    return json(400, false, `${fields.join('・')} は文字列で送ってください`);
   }
+  const { slug: slugField, url: urlField, target: targetField, body: bodyField, location: locationField, version: versionField } =
+    v as Record<(typeof fields)[number], string>;
 
-  const slug = slugFrom(slugField || urlField);
-  if (!deps.slugs.has(slug)) return json(400, false, '対象のノートが見つかりません。slug は URL の /notes/<slug>/ の部分です');
+  // 送り先：target があればそれ。なければ slug・url をノートとして引き、ノートでなければノート以外の送り先として引く
+  let slug: string;
+  let target: string | undefined;
+  if (targetField.trim()) {
+    target = targetFrom(targetField);
+    if (!target) return json(400, false, `target は ${TARGET_NAMES} のどれかにしてください（ノートには slug を使う）`);
+    slug = target;
+  } else {
+    const ref = slugField || urlField;
+    slug = slugFrom(ref);
+    if (!deps.slugs.has(slug)) {
+      target = ref ? targetFrom(ref) : undefined;
+      if (!target) {
+        return json(400, false, `対象が見つかりません。ノートは slug（URL の /notes/<slug>/ の部分）、ノート以外は target（${TARGET_NAMES}）で指定してください`);
+      }
+      slug = target;
+    }
+  }
 
   const content = checkContent(bodyField, locationField);
   if (content instanceof Response) return content;
+
+  const version = versionField.trim();
+  if (version && (charLength(version) > MAX_VERSION_CHARS || !VERSION_RE.test(version))) {
+    return json(400, false, `version は ${MAX_VERSION_CHARS} 字以内で、英数字と . - _ + / : @ ( ) と空白だけにしてください（例：コミットのハッシュ）`);
+  }
 
   const id = contentId(slug, content.location, content.body);
   const gate = deps.agentGate;
@@ -401,7 +474,7 @@ async function handleAgent(request: Request, deps: FeedbackDeps, config: Config,
     gate.busy = true;
   }
   try {
-    const res = await accept(f, config, deps, now, { via: 'agent', slug, id, ...content });
+    const res = await accept(f, config, deps, now, { via: 'agent', slug, target, version: version || undefined, id, ...content });
     if (gate && (res.status === 200 || res.status === 201)) gate.accepted.add(id);
     if (gate && res.status === 429) gate.full = true;
     return res;
