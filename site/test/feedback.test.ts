@@ -5,6 +5,7 @@ import { beforeEach, describe, test } from 'node:test';
 import {
   AGENT_DAILY_LIMIT,
   DAILY_LIMIT,
+  FEEDBACK_TARGETS,
   MAX_BODY_CHARS,
   MAX_JSON_BYTES,
   buildIssue,
@@ -365,6 +366,8 @@ describe('JSON の受け口（AI エージェント用）', () => {
       { body: AGENT_BODY },
       { slug: '2026-01-01-no-such-note', body: AGENT_BODY },
       { slug: SLUG, body: AGENT_BODY, location: 'あ'.repeat(201) },
+      { slug: SLUG, body: AGENT_BODY, target: 1 },
+      { slug: SLUG, body: AGENT_BODY, version: 1 },
     ]) {
       const { status, data } = await sendJson(payload);
       assert.equal(status, 400, JSON.stringify(payload).slice(0, 60));
@@ -388,6 +391,122 @@ describe('JSON の受け口（AI エージェント用）', () => {
     const escaped = `{"slug":"${SLUG}","body":"${'\\ud842\\udfb7'.repeat(MAX_BODY_CHARS)}"}`;
     assert.ok(Buffer.byteLength(escaped) <= MAX_JSON_BYTES);
     assert.equal((await sendJson(escaped)).status, 201);
+  });
+});
+
+describe('JSON の受け口：ノート以外の送り先（target）', () => {
+  const TOOL_BODY = 'lint_slides.py が、見出しに全角の括弧を含むと title-length を誤って出す。';
+  const toolPayload = (over: Record<string, unknown> = {}) => ({
+    target: 'tool-slides',
+    location: 'slides スキルの lint_slides.py',
+    version: '1d2b1c7',
+    body: TOOL_BODY,
+    ...over,
+  });
+
+  test('tool-slides 宛ての Issue を作る（タイトル・対象・版・ラベル）', async () => {
+    assert.ok(Object.hasOwn(FEEDBACK_TARGETS, 'tool-slides'));
+    const { status, data } = await sendJson(toolPayload());
+    assert.equal(status, 201);
+    assert.equal(data.ok, true);
+    assert.equal(created().length, 1);
+    const { title, body, labels } = created()[0].body as { title: string; body: string; labels: string[] };
+    assert.equal(title, '[feedback] tool-slides');
+    assert.deepEqual(labels, ['feedback', 'tool-slides']);
+    assert.match(body, /^- 対象: tool-slides（https:\/\/github\.com\/spin-glass\/tool-slides）\n- 経路: AI（JSON）\n- 版: `1d2b1c7`\n- 送信 ID: /);
+    assert.doesNotMatch(body, /- ノート:/);
+    assert.ok(body.includes('```text\nslides スキルの lint_slides.py\n```'));
+    assert.ok(body.includes('```text\n' + TOOL_BODY + '\n```'));
+    assert.deepEqual(readTrailer(body), { id: contentId('tool-slides', 'slides スキルの lint_slides.py', TOOL_BODY), via: 'agent' });
+  });
+
+  test('版と該当箇所は任意。版がなければその行を出さない', async () => {
+    assert.equal((await sendJson({ target: 'tool-slides', body: TOOL_BODY })).status, 201);
+    const { body } = created()[0].body as { body: string };
+    assert.doesNotMatch(body, /- 版:/);
+    assert.match(body, /（指定なし）/);
+  });
+
+  test('target の代わりに、slug や url に送り先の名前・リポジトリの URL を入れても届く', async () => {
+    for (const [i, payload] of [
+      { slug: 'tool-slides', body: `${TOOL_BODY}1` },
+      { url: 'https://github.com/spin-glass/tool-slides', body: `${TOOL_BODY}2` },
+      { url: 'https://github.com/spin-glass/tool-slides/blob/main/README.md', body: `${TOOL_BODY}3` },
+      { url: 'https://github.com/spin-glass/tool-slides.git', body: `${TOOL_BODY}4` },
+      { target: ' tool-slides ', body: `${TOOL_BODY}5` },
+      { target: 'https://github.com/spin-glass/tool-slides/', body: `${TOOL_BODY}6` },
+    ].entries()) {
+      assert.equal((await sendJson(payload)).status, 201, JSON.stringify(payload));
+      assert.equal((created()[i].body as { title: string }).title, '[feedback] tool-slides');
+    }
+  });
+
+  test('target があれば slug より優先する。ノートの slug だけなら今までどおりノート宛て', async () => {
+    assert.equal((await sendJson(toolPayload({ slug: SLUG }))).status, 201);
+    assert.equal((created()[0].body as { title: string }).title, '[feedback] tool-slides');
+    assert.equal((await sendJson(agentPayload())).status, 201);
+    const note = created()[1].body as { title: string; labels: string[]; body: string };
+    assert.equal(note.title, `[feedback] ${SLUG}`);
+    assert.deepEqual(note.labels, ['feedback']);
+    assert.match(note.body, /^- ノート: /);
+  });
+
+  test('同じ本文でも、ノート宛てと tool-slides 宛ては別の送信として受ける', async () => {
+    assert.notEqual(contentId('tool-slides', '', AGENT_BODY), contentId(SLUG, '', AGENT_BODY));
+    assert.equal((await sendJson({ slug: SLUG, body: AGENT_BODY })).status, 201);
+    assert.equal((await sendJson({ target: 'tool-slides', body: AGENT_BODY })).status, 201);
+    assert.equal(created().length, 2);
+  });
+
+  test('同じ内容の再送は1件にまとめる（版が違っても同じ送信とみなす）', async () => {
+    existing = [
+      {
+        body: buildIssue({ slug: 'tool-slides', target: 'tool-slides', noteUrl: '', location: 'slides スキルの lint_slides.py', body: TOOL_BODY, id: contentId('tool-slides', 'slides スキルの lint_slides.py', TOOL_BODY), receivedAt: NOW, via: 'agent' }).body,
+        created_at: '2026-10-25T01:00:00Z',
+      },
+    ];
+    const { status } = await sendJson(toolPayload({ version: 'abcdef0' }));
+    assert.equal(status, 200);
+    assert.equal(created().length, 0);
+  });
+
+  test('1日の上限はノート宛てと合わせて数える', async () => {
+    existing = Array.from({ length: AGENT_DAILY_LIMIT }, (_, i) => issueOf('agent', uuid(i), '2026-10-24T15:30:00Z'));
+    assert.equal((await sendJson(toolPayload())).status, 429);
+    assert.equal(created().length, 0);
+  });
+
+  test('FEEDBACK_AGENT_DISABLED で止まる', async () => {
+    assert.equal((await sendJson(toolPayload(), { ...ENV, FEEDBACK_AGENT_DISABLED: '1' })).status, 503);
+    assert.equal(calls.length, 0);
+  });
+
+  test('拒否：知らない target・版の文字や長さの誤り・送り先なしは 400（Issue を作らない）', async () => {
+    for (const payload of [
+      toolPayload({ target: 'tool-unknown' }),
+      toolPayload({ target: '2026-10-21-ai-labeling-revision-loop' }),
+      toolPayload({ target: 'https://github.com/spin-glass/tool-slides-fork' }),
+      toolPayload({ version: '1d2b1c7`\n@someone' }),
+      toolPayload({ version: 'a'.repeat(101) }),
+      toolPayload({ version: '<!-- x -->' }),
+      { slug: 'tool-unknown', body: TOOL_BODY },
+      { url: 'https://github.com/spin-glass/other', body: TOOL_BODY },
+    ]) {
+      const { status, data } = await sendJson(payload);
+      assert.equal(status, 400, JSON.stringify(payload).slice(0, 80));
+      assert.equal(data.ok, false);
+    }
+    const { data } = await sendJson(toolPayload({ target: 'tool-unknown' }));
+    assert.match(data.message, /target は tool-slides のどれかにしてください/);
+    assert.equal(calls.length, 0);
+    // 版は 100 字ちょうどまで通る
+    assert.equal((await sendJson(toolPayload({ version: 'a'.repeat(100) }))).status, 201);
+  });
+
+  test('フォームの受け口では tool-slides を受けない（ノートだけ）', async () => {
+    const { status } = await send(valid({ slug: 'tool-slides' }));
+    assert.equal(status, 400);
+    assert.equal(calls.length, 0);
   });
 });
 

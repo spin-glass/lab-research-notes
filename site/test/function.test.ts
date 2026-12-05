@@ -90,6 +90,10 @@ describe('静的に出力したページ', () => {
     assert.ok(text.includes(`](${ORIGIN}/notes/${slug}/): `));
     assert.ok(text.includes(`POST ${ORIGIN}/api/feedback`));
     assert.match(text, /30,000 字まで/);
+    // ノート以外の送り先
+    assert.match(text, /### ノート以外の送り先/);
+    assert.ok(text.includes('`tool-slides`：'));
+    assert.ok(text.includes('{"target": "tool-slides"'));
   });
 
   test('ノートのページに、フォームと AI 向けの文面（そのノートの slug 入り）がある', () => {

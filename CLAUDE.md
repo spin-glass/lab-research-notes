@@ -42,7 +42,9 @@
 
 公開サイトの各ノート末尾のフォームと、AI エージェント用の JSON の受け口（`POST /api/feedback`、送り方は公開サイトの `/llms.txt`）から届いた指摘は、非公開の受信箱リポジトリ `spin-glass/tool-notes-inbox` に label `feedback` の Issue として入る（title `[feedback] <slug>`、本文にノートの URL・経路（フォーム／AI）・該当箇所・本文・送信 ID・受信日時）。定期処理はしない。取り込むときだけ次を行う。
 
-1. `make inbox`（= `gh issue list -R spin-glass/tool-notes-inbox -l feedback -s open`）で未処理を取る
+同じ受け口は、ノート以外の送り先（`site/src/lib/feedback.ts` の `FEEDBACK_TARGETS`。いまは tool-slides）への指摘も受け、同じ受信箱に title `[feedback] <送り先>`、label `feedback` と送り先と同名の label で入れる。それらはこのリポジトリでは扱わず、送り先のリポジトリの手順（tool-slides は README の「改善点を送る・取り込む」）で取り込む。送り先を足すときは、受信箱に同名の label を作り、`make inbox` の除外にも足す。
+
+1. `make inbox`（= `gh issue list -R spin-glass/tool-notes-inbox -l feedback -s open --search "-label:tool-slides"`）でノート宛ての未処理を取る
 2. Issue の slug から `notes/<slug>.md` を開き、指摘を出典で検証してから直す。結論は黙って書き換えず `## 追記 YYYY-MM-DD` に書く（上の「絶対制約」「作業手順」に従う）
 3. 1ノート1コミット `update: <title>`。`python3 scripts/build_index.py --check` と `python3 scripts/build_index.py` を通す
 4. 反映したコミットの URL を Issue に1行コメントして close（URL が要るので push 後。push は本人の指示があるとき）
