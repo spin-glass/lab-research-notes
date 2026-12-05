@@ -46,7 +46,7 @@ export function apiUsage(origin: string): string {
     '- `slug`（必須）：ノートの URL の `/notes/<slug>/` の部分。代わりに `url` にノートの URL を入れてもよい',
     `- \`body\`（必須）：本文。${maxBody} 字まで。Markdown で書いてよい（書いた文字のまま保存される）`,
     `- \`location\`（任意）：該当箇所。${MAX_LOCATION_CHARS} 字まで（例：根拠の表の2行目）`,
-    '- 応答は `{"ok": true|false, "message": "..."}`。201 は受付、200 は同じ内容を受付済み、400・413 は入力の誤り（`message` に理由）、429 は1日の受付上限、503 は受付の停止中',
+    '- 応答は `{"ok": true|false, "message": "..."}`。201 は受付、200 は同じ内容を受付済み、400・413 は入力の誤り（`message` に理由）、429 は1日の受付上限か処理中の送信（後者は数秒おいて送り直す）、503 は受付の停止中',
     '- `Content-Type` は `application/json` にする。フォームの形式で送ると、人の操作の確認が要るので通らない',
     '- 長い本文は JSON をファイルに書いてから送る：',
     `  \`${curlLine(origin)}\``,

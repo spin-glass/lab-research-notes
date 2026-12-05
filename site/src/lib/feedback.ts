@@ -18,6 +18,8 @@ export const MAX_JSON_BYTES = 512 * 1024;
 export const FEEDBACK_LABEL = 'feedback';
 export const UNAVAILABLE_MESSAGE = '現在送信できません';
 export const AGENT_DISABLED_MESSAGE = 'JSON での送信は現在受け付けていません';
+const DAILY_LIMIT_MESSAGE = '本日の受付上限に達しました。明日以降にお試しください';
+const ACCEPTED_MESSAGE = '送信しました（受付済み）';
 
 export type Via = 'form' | 'agent';
 
@@ -45,6 +47,26 @@ export interface FeedbackDeps {
   siteUrl: string;
   fetch?: typeof fetch;
   now?: () => Date;
+  /** JSON の受け口の、関数インスタンス内の記憶（createAgentGate）。なければ毎回 GitHub に問い合わせる */
+  agentGate?: AgentGate;
+}
+
+/**
+ * JSON の受け口は認証がないので、連続して送られても GitHub API を使い切らないよう、関数インスタンス内で次を覚える。
+ * - 処理中は次の送信を断る。同時に届いた送信が、互いの作成前の一覧を見て上限を越えるのを防ぐ
+ * - 上限に達した日と受付済みの送信 ID を覚え、その日のうちは GitHub に問い合わせずに返す
+ * インスタンスをまたいでは共有しない。上限そのものは、これまでどおり受信箱の一覧で数える
+ */
+export interface AgentGate {
+  busy: boolean;
+  /** 記憶の対象の日（JST 0時の UTC ミリ秒）。日が変わったら記憶を捨てる */
+  day: number;
+  full: boolean;
+  accepted: Set<string>;
+}
+
+export function createAgentGate(): AgentGate {
+  return { busy: false, day: 0, full: false, accepted: new Set() };
 }
 
 interface Config {
@@ -268,12 +290,12 @@ async function accept(f: typeof fetch, config: Config, deps: FeedbackDeps, now: 
   const trailers = recent.map((i) => ({ created: new Date(i.created_at).getTime(), trailer: readTrailer(i.body) }));
 
   // 同じ送信 ID の再送は作成せず成功として返す
-  if (trailers.some((t) => t.trailer?.id === s.id)) return json(200, true, '送信しました（受付済み）');
+  if (trailers.some((t) => t.trailer?.id === s.id)) return json(200, true, ACCEPTED_MESSAGE);
 
   // 目印のない Issue（手で作ったものなど）はフォーム側に数える
   const today = trailers.filter((t) => t.created >= dayStart.getTime() && (t.trailer?.via ?? 'form') === s.via).length;
   if (today >= (s.via === 'agent' ? AGENT_DAILY_LIMIT : DAILY_LIMIT)) {
-    return json(429, false, '本日の受付上限に達しました。明日以降にお試しください');
+    return json(429, false, DAILY_LIMIT_MESSAGE);
   }
 
   const noteUrl = new URL(`/notes/${s.slug}/`, deps.siteUrl).toString();
@@ -368,11 +390,25 @@ async function handleAgent(request: Request, deps: FeedbackDeps, config: Config,
   const content = checkContent(bodyField, locationField);
   if (content instanceof Response) return content;
 
+  const id = contentId(slug, content.location, content.body);
+  const gate = deps.agentGate;
+  if (gate) {
+    const day = startOfJstDay(now).getTime();
+    if (gate.day !== day) Object.assign(gate, { day, full: false, accepted: new Set() });
+    if (gate.accepted.has(id)) return json(200, true, ACCEPTED_MESSAGE);
+    if (gate.full) return json(429, false, DAILY_LIMIT_MESSAGE);
+    if (gate.busy) return json(429, false, '処理中の送信があります。数秒おいてから送り直してください');
+    gate.busy = true;
+  }
   try {
-    const id = contentId(slug, content.location, content.body);
-    return await accept(f, config, deps, now, { via: 'agent', slug, id, ...content });
+    const res = await accept(f, config, deps, now, { via: 'agent', slug, id, ...content });
+    if (gate && (res.status === 200 || res.status === 201)) gate.accepted.add(id);
+    if (gate && res.status === 429) gate.full = true;
+    return res;
   } catch (e) {
     return upstreamFailure(e);
+  } finally {
+    if (gate) gate.busy = false;
   }
 }
 

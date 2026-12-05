@@ -9,12 +9,14 @@ import {
   MAX_JSON_BYTES,
   buildIssue,
   contentId,
+  createAgentGate,
   createAppJwt,
   formatJst,
   handleFeedback,
   readTrailer,
   startOfJstDay,
   submissionMarker,
+  type AgentGate,
   type FeedbackEnv,
 } from '../src/lib/feedback.ts';
 
@@ -97,14 +99,26 @@ async function send(fields: Record<string, string>, env: FeedbackEnv = ENV) {
 }
 
 /** JSON の受け口（AI エージェント用）へ送る。Turnstile のトークンも Origin も付けない */
-async function sendJson(payload: unknown, env: FeedbackEnv = ENV, contentType = 'application/json') {
+async function sendJson(
+  payload: unknown,
+  env: FeedbackEnv = ENV,
+  contentType = 'application/json',
+  gated: { agentGate?: AgentGate; now?: Date; fetch?: typeof fetch } = {},
+) {
   const res = await handleFeedback(
     new Request('https://notes.spin-glass.dev/api/feedback', {
       method: 'POST',
       headers: { 'content-type': contentType },
       body: typeof payload === 'string' ? payload : JSON.stringify(payload),
     }),
-    { env, slugs: new Set([SLUG]), siteUrl: 'https://notes.spin-glass.dev', fetch: mockFetch, now: () => NOW },
+    {
+      env,
+      slugs: new Set([SLUG]),
+      siteUrl: 'https://notes.spin-glass.dev',
+      fetch: gated.fetch ?? mockFetch,
+      now: () => gated.now ?? NOW,
+      agentGate: gated.agentGate,
+    },
   );
   return { status: res.status, data: (await res.json()) as { ok: boolean; message: string } };
 }
@@ -374,6 +388,52 @@ describe('JSON の受け口（AI エージェント用）', () => {
     const escaped = `{"slug":"${SLUG}","body":"${'\\ud842\\udfb7'.repeat(MAX_BODY_CHARS)}"}`;
     assert.ok(Buffer.byteLength(escaped) <= MAX_JSON_BYTES);
     assert.equal((await sendJson(escaped)).status, 201);
+  });
+});
+
+describe('JSON の受け口：関数インスタンス内の記憶（agentGate）', () => {
+  const gh = () => calls.filter((c) => c.url.startsWith('https://api.github.com/'));
+
+  test('受付済みの内容の再送は、GitHub に問い合わせずに 200', async () => {
+    const agentGate = createAgentGate();
+    assert.equal((await sendJson(agentPayload(), ENV, undefined, { agentGate })).status, 201);
+    calls = [];
+    const { status, data } = await sendJson(agentPayload(), ENV, undefined, { agentGate });
+    assert.equal(status, 200);
+    assert.equal(data.ok, true);
+    assert.equal(gh().length, 0);
+  });
+
+  test('上限に達したら、その日のうちは GitHub に問い合わせずに 429。日が変われば受ける', async () => {
+    const agentGate = createAgentGate();
+    existing = Array.from({ length: AGENT_DAILY_LIMIT }, (_, i) => issueOf('agent', uuid(i), '2026-10-24T15:30:00Z'));
+    assert.equal((await sendJson(agentPayload(), ENV, undefined, { agentGate })).status, 429);
+    calls = [];
+    assert.equal((await sendJson(agentPayload({ body: `${AGENT_BODY}別` }), ENV, undefined, { agentGate })).status, 429);
+    assert.equal(gh().length, 0);
+    // 翌日（JST）。前日分は上限に数えない
+    const nextDay = new Date(NOW.getTime() + 24 * 60 * 60 * 1000);
+    assert.equal((await sendJson(agentPayload(), ENV, undefined, { agentGate, now: nextDay })).status, 201);
+  });
+
+  test('同時に届いた送信は1件だけ処理し、ほかは 429（作成前の一覧を見て上限を越えない）', async () => {
+    const agentGate = createAgentGate();
+    const results = await Promise.all(
+      [1, 2, 3].map((n) => sendJson(agentPayload({ body: `${AGENT_BODY}${n}` }), ENV, undefined, { agentGate })),
+    );
+    assert.deepEqual(results.map((r) => r.status).sort(), [201, 429, 429]);
+    assert.match(results.find((r) => r.status === 429)!.data.message, /処理中/);
+    assert.equal(created().length, 1);
+    // 処理が終われば次を受ける
+    assert.equal((await sendJson(agentPayload({ body: `${AGENT_BODY}4` }), ENV, undefined, { agentGate })).status, 201);
+  });
+
+  test('GitHub が失敗しても処理中のままにしない', async () => {
+    const agentGate = createAgentGate();
+    const failing: typeof fetch = async () => new Response('{}', { status: 500 });
+    assert.equal((await sendJson(agentPayload(), ENV, undefined, { agentGate, fetch: failing })).status, 502);
+    assert.equal(agentGate.busy, false);
+    assert.equal((await sendJson(agentPayload(), ENV, undefined, { agentGate })).status, 201);
   });
 });
 

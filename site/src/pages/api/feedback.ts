@@ -8,12 +8,14 @@ import {
   TURNSTILE_SECRET_KEY,
 } from 'astro:env/server';
 import noteSlugs from 'virtual:note-slugs';
-import { handleFeedback } from '../../lib/feedback.ts';
+import { createAgentGate, handleFeedback } from '../../lib/feedback.ts';
 
 export const prerender = false;
 
 // 本番の関数では content collection を読まない。slug 一覧はビルド時に埋め込んだ定数
 const slugs: ReadonlySet<string> = new Set(noteSlugs);
+// 関数インスタンスが生きているあいだ、JSON の受け口の処理中・上限・受付済みを覚える
+const agentGate = createAgentGate();
 
 // フォーム（Turnstile あり）と JSON（AI エージェント用、認証なし）の両方をここで受ける。
 // Astro の security.checkOrigin は、他サイトからのフォームの POST（Origin が違うもの）を 403 にする。
@@ -31,4 +33,5 @@ export const POST: APIRoute = async ({ request, site }) =>
     },
     slugs,
     siteUrl: (site ?? new URL(request.url)).origin,
+    agentGate,
   });
