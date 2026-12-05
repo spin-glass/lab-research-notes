@@ -18,6 +18,7 @@ const { Content } = await render(note);
     <p class="muted">
       {formatDate(date)}
       {status !== 'active' && <>・{status}</>}
+      ・<a href="#feedback">フィードバックを送る</a>
     </p>
     <p>{topics.map((t) => <a class="tag" href={`/topics/${t}/`}>{t}</a>)}</p>
     {status === 'superseded' && (

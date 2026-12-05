@@ -54,6 +54,8 @@ export default defineConfig({
       GITHUB_APP_INSTALLATION_ID: envField.string({ context: 'server', access: 'secret', optional: true }),
       GITHUB_APP_PRIVATE_KEY: envField.string({ context: 'server', access: 'secret', optional: true }),
       FEEDBACK_INBOX_REPO: envField.string({ context: 'server', access: 'secret', optional: true }),
+      // 1 / true で JSON の受け口（AI エージェント用）だけを止める
+      FEEDBACK_AGENT_DISABLED: envField.string({ context: 'server', access: 'secret', optional: true }),
     },
   },
 });

@@ -1,11 +1,27 @@
 // /api/feedback の本体。Astro に依存させず、node --test から直接呼べるようにしている。
-import { createSign } from 'node:crypto';
+//
+// 受け口は2つ。
+// - フォーム（multipart / urlencoded）：Turnstile で人の操作を確かめる
+// - JSON（content-type: application/json）：AI エージェント用。認証も Turnstile もなく、
+//   1日の上限をフォームと別に数えることで、ここへの大量送信がフォームを止めないようにする
+import { createHash, createSign } from 'node:crypto';
 
-export const MAX_BODY_CHARS = 4000;
+// GitHub の Issue 本文の上限（65,536 字）に、見出しとコードブロックの分を残して収まる値
+export const MAX_BODY_CHARS = 30000;
 export const MAX_LOCATION_CHARS = 200;
+/** フォーム経由の1日（JST）の上限 */
 export const DAILY_LIMIT = 50;
+/** JSON 経由の1日（JST）の上限。フォームの上限とは別に数える */
+export const AGENT_DAILY_LIMIT = 20;
+/** JSON の受信サイズの上限。本文が全部 \uXXXX で書かれていても MAX_BODY_CHARS まで入る */
+export const MAX_JSON_BYTES = 512 * 1024;
 export const FEEDBACK_LABEL = 'feedback';
 export const UNAVAILABLE_MESSAGE = '現在送信できません';
+export const AGENT_DISABLED_MESSAGE = 'JSON での送信は現在受け付けていません';
+const DAILY_LIMIT_MESSAGE = '本日の受付上限に達しました。明日以降にお試しください';
+const ACCEPTED_MESSAGE = '送信しました（受付済み）';
+
+export type Via = 'form' | 'agent';
 
 const TURNSTILE_VERIFY_URL = 'https://challenges.cloudflare.com/turnstile/v0/siteverify';
 const GITHUB_API = 'https://api.github.com';
@@ -19,6 +35,8 @@ export interface FeedbackEnv {
   GITHUB_APP_INSTALLATION_ID?: string;
   GITHUB_APP_PRIVATE_KEY?: string;
   FEEDBACK_INBOX_REPO?: string;
+  /** 1 / true のとき JSON の受け口だけを止める */
+  FEEDBACK_AGENT_DISABLED?: string;
 }
 
 export interface FeedbackDeps {
@@ -29,10 +47,29 @@ export interface FeedbackDeps {
   siteUrl: string;
   fetch?: typeof fetch;
   now?: () => Date;
+  /** JSON の受け口の、関数インスタンス内の記憶（createAgentGate）。なければ毎回 GitHub に問い合わせる */
+  agentGate?: AgentGate;
+}
+
+/**
+ * JSON の受け口は認証がないので、連続して送られても GitHub API を使い切らないよう、関数インスタンス内で次を覚える。
+ * - 処理中は次の送信を断る。同時に届いた送信が、互いの作成前の一覧を見て上限を越えるのを防ぐ
+ * - 上限に達した日と受付済みの送信 ID を覚え、その日のうちは GitHub に問い合わせずに返す
+ * インスタンスをまたいでは共有しない。上限そのものは、これまでどおり受信箱の一覧で数える
+ */
+export interface AgentGate {
+  busy: boolean;
+  /** 記憶の対象の日（JST 0時の UTC ミリ秒）。日が変わったら記憶を捨てる */
+  day: number;
+  full: boolean;
+  accepted: Set<string>;
+}
+
+export function createAgentGate(): AgentGate {
+  return { busy: false, day: 0, full: false, accepted: new Set() };
 }
 
 interface Config {
-  turnstileSecret: string;
   appId: string;
   installationId: string;
   privateKey: string;
@@ -48,15 +85,18 @@ function json(status: number, ok: boolean, message: string): Response {
 }
 
 function readConfig(env: FeedbackEnv): Config | null {
-  const turnstileSecret = env.TURNSTILE_SECRET_KEY?.trim();
   const appId = env.GITHUB_APP_ID?.trim();
   const installationId = env.GITHUB_APP_INSTALLATION_ID?.trim();
   // Vercel の環境変数に1行で入れた場合の \n を改行に戻す
   const privateKey = env.GITHUB_APP_PRIVATE_KEY?.replace(/\\n/g, '\n').trim();
   const inbox = env.FEEDBACK_INBOX_REPO?.trim();
-  if (!turnstileSecret || !appId || !installationId || !privateKey || !inbox || !REPO_RE.test(inbox)) return null;
+  if (!appId || !installationId || !privateKey || !inbox || !REPO_RE.test(inbox)) return null;
   const [owner, repo] = inbox.split('/');
-  return { turnstileSecret, appId, installationId, privateKey, owner, repo };
+  return { appId, installationId, privateKey, owner, repo };
+}
+
+function isOn(value: string | undefined): boolean {
+  return /^(1|true|yes|on)$/i.test(value?.trim() ?? '');
 }
 
 function field(form: FormData, name: string): string {
@@ -91,11 +131,30 @@ export function submissionMarker(id: string): string {
   return `<!-- feedback-submission-id: ${id} -->`;
 }
 
-export function buildIssue(p: { slug: string; noteUrl: string; location: string; body: string; id: string; receivedAt: Date }) {
+const AGENT_MARKER = '<!-- feedback-via: agent -->';
+// 送信 ID と経路の目印は Issue 本文の末尾に置く。利用者の文字列はコードブロックの中にしか入らないので、
+// 末尾だけを読めば、本文に同じ文字列を書かれても取り違えない
+const TRAILER_RE = /<!-- feedback-submission-id: ([0-9a-f-]{36}) -->(\r?\n<!-- feedback-via: agent -->)?\s*$/;
+
+/** Issue 本文の末尾から送信 ID と経路を読む。目印がなければ null */
+export function readTrailer(issueBody: string | null | undefined): { id: string; via: Via } | null {
+  const m = TRAILER_RE.exec(issueBody ?? '');
+  return m ? { id: m[1], via: m[2] ? 'agent' : 'form' } : null;
+}
+
+/** JSON 経由の送信 ID。内容から決めるので、同じ内容の再送は同じ ID になる */
+export function contentId(slug: string, location: string, body: string): string {
+  const h = createHash('sha256').update(JSON.stringify([slug, location, body])).digest('hex');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20, 32)}`;
+}
+
+export function buildIssue(p: { slug: string; noteUrl: string; location: string; body: string; id: string; receivedAt: Date; via?: Via }) {
+  const agent = p.via === 'agent';
   return {
     title: `[feedback] ${p.slug}`,
     body: [
       `- ノート: ${p.noteUrl}`,
+      `- 経路: ${agent ? 'AI（JSON）' : 'フォーム'}`,
       `- 送信 ID: \`${p.id}\``,
       `- 受信日時: ${formatJst(p.receivedAt)}`,
       '',
@@ -108,6 +167,7 @@ export function buildIssue(p: { slug: string; noteUrl: string; location: string;
       fenced(p.body),
       '',
       submissionMarker(p.id),
+      ...(agent ? [AGENT_MARKER] : []),
       '',
     ].join('\n'),
     labels: [FEEDBACK_LABEL],
@@ -202,11 +262,55 @@ async function createIssue(f: typeof fetch, token: string, c: Config, issue: Ret
   if (!res.ok) throw new UpstreamError(`create issue ${res.status}`);
 }
 
-export async function handleFeedback(request: Request, deps: FeedbackDeps): Promise<Response> {
-  const config = readConfig(deps.env);
-  if (!config) return json(503, false, UNAVAILABLE_MESSAGE);
-  const f = deps.fetch ?? fetch;
-  const now = deps.now?.() ?? new Date();
+interface Submission {
+  via: Via;
+  slug: string;
+  id: string;
+  body: string;
+  location: string;
+}
+
+/** 本文・該当箇所の検査（両方の受け口で共通）。通らなければ Response を返す */
+function checkContent(rawBody: string, rawLocation: string): Response | { body: string; location: string } {
+  const body = rawBody.replace(/\r\n?/g, '\n').trim();
+  if (!body) return json(400, false, '本文を入力してください');
+  if (charLength(body) > MAX_BODY_CHARS) return json(413, false, `本文は ${MAX_BODY_CHARS.toLocaleString('en-US')} 字以内にしてください`);
+
+  const location = rawLocation.replace(/\s+/g, ' ').trim();
+  if (charLength(location) > MAX_LOCATION_CHARS) return json(400, false, `該当箇所は ${MAX_LOCATION_CHARS} 字以内にしてください`);
+
+  return { body, location };
+}
+
+/** 重複と上限を確かめて Issue を作る */
+async function accept(f: typeof fetch, config: Config, deps: FeedbackDeps, now: Date, s: Submission): Promise<Response> {
+  const token = await getInstallationToken(f, config, now);
+  const dayStart = startOfJstDay(now);
+  const recent = await listRecentFeedback(f, token, config, new Date(dayStart.getTime() - 24 * 60 * 60 * 1000));
+  const trailers = recent.map((i) => ({ created: new Date(i.created_at).getTime(), trailer: readTrailer(i.body) }));
+
+  // 同じ送信 ID の再送は作成せず成功として返す
+  if (trailers.some((t) => t.trailer?.id === s.id)) return json(200, true, ACCEPTED_MESSAGE);
+
+  // 目印のない Issue（手で作ったものなど）はフォーム側に数える
+  const today = trailers.filter((t) => t.created >= dayStart.getTime() && (t.trailer?.via ?? 'form') === s.via).length;
+  if (today >= (s.via === 'agent' ? AGENT_DAILY_LIMIT : DAILY_LIMIT)) {
+    return json(429, false, DAILY_LIMIT_MESSAGE);
+  }
+
+  const noteUrl = new URL(`/notes/${s.slug}/`, deps.siteUrl).toString();
+  await createIssue(f, token, config, buildIssue({ ...s, noteUrl, receivedAt: now }));
+  return json(201, true, '送信しました。ありがとうございます');
+}
+
+function upstreamFailure(e: unknown): Response {
+  console.error('feedback upstream error:', e instanceof Error ? e.message : e);
+  return json(502, false, '送信に失敗しました。時間をおいてお試しください');
+}
+
+async function handleForm(request: Request, deps: FeedbackDeps, config: Config, f: typeof fetch, now: Date): Promise<Response> {
+  const turnstileSecret = deps.env.TURNSTILE_SECRET_KEY?.trim();
+  if (!turnstileSecret) return json(503, false, UNAVAILABLE_MESSAGE);
 
   let form: FormData;
   try {
@@ -219,42 +323,103 @@ export async function handleFeedback(request: Request, deps: FeedbackDeps): Prom
   if (field(form, 'website') !== '') return json(400, false, '送信できませんでした');
 
   const slug = field(form, 'slug');
+  // slug の欄がないのは、JSON を content-type なしで送った場合（curl -d の既定はフォームの形式）が多い
+  if (!form.has('slug')) return json(400, false, 'JSON で送るときは content-type: application/json を付けてください');
   if (!deps.slugs.has(slug)) return json(400, false, '対象のノートが見つかりません');
 
   const id = field(form, 'submission_id').trim().toLowerCase();
   if (!UUID_RE.test(id)) return json(400, false, '送信 ID が不正です。ページを再読み込みしてください');
 
-  const body = field(form, 'body').replace(/\r\n?/g, '\n').trim();
-  if (!body) return json(400, false, '本文を入力してください');
-  if (charLength(body) > MAX_BODY_CHARS) return json(413, false, `本文は ${MAX_BODY_CHARS.toLocaleString('en-US')} 字以内にしてください`);
-
-  const location = field(form, 'location').replace(/\s+/g, ' ').trim();
-  if (charLength(location) > MAX_LOCATION_CHARS) return json(400, false, `該当箇所は ${MAX_LOCATION_CHARS} 字以内にしてください`);
+  const content = checkContent(field(form, 'body'), field(form, 'location'));
+  if (content instanceof Response) return content;
 
   const turnstileToken = field(form, 'cf-turnstile-response');
   if (!turnstileToken) return json(400, false, '確認（Turnstile）が完了していません');
 
   try {
-    if (!(await verifyTurnstile(f, config.turnstileSecret, turnstileToken, id))) {
+    if (!(await verifyTurnstile(f, turnstileSecret, turnstileToken, id))) {
       return json(403, false, '確認（Turnstile）に失敗しました。もう一度お試しください');
     }
-
-    const token = await getInstallationToken(f, config, now);
-    const dayStart = startOfJstDay(now);
-    const recent = await listRecentFeedback(f, token, config, new Date(dayStart.getTime() - 24 * 60 * 60 * 1000));
-
-    // 同じ送信 ID の再送は作成せず成功として返す
-    const marker = submissionMarker(id);
-    if (recent.some((i) => i.body?.includes(marker))) return json(200, true, '送信しました（受付済み）');
-
-    const today = recent.filter((i) => new Date(i.created_at).getTime() >= dayStart.getTime()).length;
-    if (today >= DAILY_LIMIT) return json(429, false, '本日の受付上限に達しました。明日以降にお試しください');
-
-    const noteUrl = new URL(`/notes/${slug}/`, deps.siteUrl).toString();
-    await createIssue(f, token, config, buildIssue({ slug, noteUrl, location, body, id, receivedAt: now }));
-    return json(201, true, '送信しました。ありがとうございます');
+    return await accept(f, config, deps, now, { via: 'form', slug, id, ...content });
   } catch (e) {
-    console.error('feedback upstream error:', e instanceof Error ? e.message : e);
-    return json(502, false, '送信に失敗しました。時間をおいてお試しください');
+    return upstreamFailure(e);
   }
+}
+
+/** slug そのもの、またはノートの URL・パス（/notes/<slug>/）から slug を取り出す */
+function slugFrom(value: string): string {
+  const v = value.trim();
+  const m = /\/notes\/([^/?#]+)/.exec(v);
+  return m ? m[1] : v;
+}
+
+async function handleAgent(request: Request, deps: FeedbackDeps, config: Config, f: typeof fetch, now: Date): Promise<Response> {
+  if (isOn(deps.env.FEEDBACK_AGENT_DISABLED)) return json(503, false, AGENT_DISABLED_MESSAGE);
+
+  const tooLarge = () => json(413, false, `送信内容が大きすぎます（${MAX_JSON_BYTES / 1024} KB まで）`);
+  if (Number(request.headers.get('content-length') ?? 0) > MAX_JSON_BYTES) return tooLarge();
+
+  let data: unknown;
+  try {
+    const raw = await request.text();
+    if (Buffer.byteLength(raw) > MAX_JSON_BYTES) return tooLarge();
+    data = JSON.parse(raw);
+  } catch {
+    return json(400, false, 'JSON を読み取れませんでした');
+  }
+  if (typeof data !== 'object' || data === null || Array.isArray(data)) {
+    return json(400, false, 'JSON のオブジェクト（slug・body・location）を送ってください');
+  }
+
+  const o = data as Record<string, unknown>;
+  const text = (name: string): string | null => {
+    const v = o[name];
+    return v === undefined || v === null ? '' : typeof v === 'string' ? v : null;
+  };
+  const slugField = text('slug');
+  const urlField = text('url');
+  const bodyField = text('body');
+  const locationField = text('location');
+  if (slugField === null || urlField === null || bodyField === null || locationField === null) {
+    return json(400, false, 'slug・url・body・location は文字列で送ってください');
+  }
+
+  const slug = slugFrom(slugField || urlField);
+  if (!deps.slugs.has(slug)) return json(400, false, '対象のノートが見つかりません。slug は URL の /notes/<slug>/ の部分です');
+
+  const content = checkContent(bodyField, locationField);
+  if (content instanceof Response) return content;
+
+  const id = contentId(slug, content.location, content.body);
+  const gate = deps.agentGate;
+  if (gate) {
+    const day = startOfJstDay(now).getTime();
+    if (gate.day !== day) Object.assign(gate, { day, full: false, accepted: new Set() });
+    if (gate.accepted.has(id)) return json(200, true, ACCEPTED_MESSAGE);
+    if (gate.full) return json(429, false, DAILY_LIMIT_MESSAGE);
+    if (gate.busy) return json(429, false, '処理中の送信があります。数秒おいてから送り直してください');
+    gate.busy = true;
+  }
+  try {
+    const res = await accept(f, config, deps, now, { via: 'agent', slug, id, ...content });
+    if (gate && (res.status === 200 || res.status === 201)) gate.accepted.add(id);
+    if (gate && res.status === 429) gate.full = true;
+    return res;
+  } catch (e) {
+    return upstreamFailure(e);
+  } finally {
+    if (gate) gate.busy = false;
+  }
+}
+
+function isJsonRequest(request: Request): boolean {
+  return (request.headers.get('content-type') ?? '').split(';')[0].trim().toLowerCase() === 'application/json';
+}
+
+export async function handleFeedback(request: Request, deps: FeedbackDeps): Promise<Response> {
+  const config = readConfig(deps.env);
+  if (!config) return json(503, false, UNAVAILABLE_MESSAGE);
+  const f = deps.fetch ?? fetch;
+  const now = deps.now?.() ?? new Date();
+  return isJsonRequest(request) ? handleAgent(request, deps, config, f, now) : handleForm(request, deps, config, f, now);
 }
