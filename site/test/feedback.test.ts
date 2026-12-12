@@ -1,4 +1,4 @@
-// /api/feedback の本体を、GitHub と Turnstile への通信をモックして確かめる。
+// /api/feedback の本体を、GitHub と Turnstile への通信をモックして確認する。
 import { strict as assert } from 'node:assert';
 import { createVerify, generateKeyPairSync } from 'node:crypto';
 import { beforeEach, describe, test } from 'node:test';
@@ -99,7 +99,7 @@ async function send(fields: Record<string, string>, env: FeedbackEnv = ENV) {
   return { status: res.status, data: (await res.json()) as { ok: boolean; message: string } };
 }
 
-/** JSON の受け口（AI エージェント用）へ送る。Turnstile のトークンも Origin も付けない */
+/** JSON のエンドポイント（AI エージェント用）へ送る。Turnstile のトークンも Origin も付けない */
 async function sendJson(
   payload: unknown,
   env: FeedbackEnv = ENV,
@@ -268,7 +268,7 @@ describe('再送と上限', () => {
   });
 });
 
-describe('JSON の受け口（AI エージェント用）', () => {
+describe('JSON のエンドポイント（AI エージェント用）', () => {
   test('Turnstile なしで Issue を1件作る。経路は AI、送信 ID は内容から決まる', async () => {
     const { status, data } = await sendJson(agentPayload());
     assert.equal(status, 201);
@@ -394,7 +394,7 @@ describe('JSON の受け口（AI エージェント用）', () => {
   });
 });
 
-describe('JSON の受け口：ノート以外の送り先（target）', () => {
+describe('JSON のエンドポイント：ノート以外の送り先（target）', () => {
   const TOOL_BODY = 'lint_slides.py が、見出しに全角の括弧を含むと title-length を誤って出す。';
   const toolPayload = (over: Record<string, unknown> = {}) => ({
     target: 'tool-slides',
@@ -503,14 +503,14 @@ describe('JSON の受け口：ノート以外の送り先（target）', () => {
     assert.equal((await sendJson(toolPayload({ version: 'a'.repeat(100) }))).status, 201);
   });
 
-  test('フォームの受け口では tool-slides を受けない（ノートだけ）', async () => {
+  test('フォームからの送信では tool-slides を受けない（ノートだけ）', async () => {
     const { status } = await send(valid({ slug: 'tool-slides' }));
     assert.equal(status, 400);
     assert.equal(calls.length, 0);
   });
 });
 
-describe('JSON の受け口：関数インスタンス内の記憶（agentGate）', () => {
+describe('JSON のエンドポイント：関数インスタンス内の記憶（agentGate）', () => {
   const gh = () => calls.filter((c) => c.url.startsWith('https://api.github.com/'));
 
   test('受付済みの内容の再送は、GitHub に問い合わせずに 200', async () => {

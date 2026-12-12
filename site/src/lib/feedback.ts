@@ -1,7 +1,7 @@
 // /api/feedback の本体。Astro に依存させず、node --test から直接呼べるようにしている。
 //
-// 受け口は2つ。
-// - フォーム（multipart / urlencoded）：Turnstile で人の操作を確かめる。送り先はノートだけ
+// 送り方は2つ。
+// - フォーム（multipart / urlencoded）：Turnstile で人の操作を確認する。送り先はノートだけ
 // - JSON（content-type: application/json）：AI エージェント用。認証も Turnstile もなく、
 //   1日の上限をフォームと別に数えることで、ここへの大量送信がフォームを止めないようにする。
 //   送り先はノートと、FEEDBACK_TARGETS に挙げたノート以外のもの（tool-slides など）
@@ -58,7 +58,7 @@ export interface FeedbackEnv {
   GITHUB_APP_INSTALLATION_ID?: string;
   GITHUB_APP_PRIVATE_KEY?: string;
   FEEDBACK_INBOX_REPO?: string;
-  /** 1 / true のとき JSON の受け口だけを止める */
+  /** 1 / true のとき JSON のエンドポイントだけを止める */
   FEEDBACK_AGENT_DISABLED?: string;
 }
 
@@ -70,12 +70,12 @@ export interface FeedbackDeps {
   siteUrl: string;
   fetch?: typeof fetch;
   now?: () => Date;
-  /** JSON の受け口の、関数インスタンス内の記憶（createAgentGate）。なければ毎回 GitHub に問い合わせる */
+  /** JSON のエンドポイントの、関数インスタンス内の記憶（createAgentGate）。なければ毎回 GitHub に問い合わせる */
   agentGate?: AgentGate;
 }
 
 /**
- * JSON の受け口は認証がないので、連続して送られても GitHub API を使い切らないよう、関数インスタンス内で次を覚える。
+ * JSON のエンドポイントは認証がないので、連続して送られても GitHub API を使い切らないよう、関数インスタンス内で次を覚える。
  * - 処理中は次の送信を断る。同時に届いた送信が、互いの作成前の一覧を見て上限を越えるのを防ぐ
  * - 上限に達した日と受付済みの送信 ID を覚え、その日のうちは GitHub に問い合わせずに返す
  * インスタンスをまたいでは共有しない。上限そのものは、これまでどおり受信箱の一覧で数える
@@ -310,7 +310,7 @@ interface Submission {
   location: string;
 }
 
-/** 本文・該当箇所の検査（両方の受け口で共通）。通らなければ Response を返す */
+/** 本文・該当箇所の検査（フォームと JSON の両方で共通）。通らなければ Response を返す */
 function checkContent(rawBody: string, rawLocation: string): Response | { body: string; location: string } {
   const body = rawBody.replace(/\r\n?/g, '\n').trim();
   if (!body) return json(400, false, '本文を入力してください');
@@ -322,7 +322,7 @@ function checkContent(rawBody: string, rawLocation: string): Response | { body: 
   return { body, location };
 }
 
-/** 重複と上限を確かめて Issue を作る */
+/** 重複と上限を確認して Issue を作る */
 async function accept(f: typeof fetch, config: Config, deps: FeedbackDeps, now: Date, s: Submission): Promise<Response> {
   const token = await getInstallationToken(f, config, now);
   const dayStart = startOfJstDay(now);
