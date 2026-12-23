@@ -4,7 +4,7 @@
 // - フォーム（multipart / urlencoded）：Turnstile で人の操作を確認する。送り先はノートだけ
 // - JSON（content-type: application/json）：AI エージェント用。認証も Turnstile もなく、
 //   1日の上限をフォームと別に数えることで、ここへの大量送信がフォームを止めないようにする。
-//   送り先はノートと、FEEDBACK_TARGETS に挙げたノート以外のもの（tool-slides など）
+//   送り先はノートと、FEEDBACK_TARGETS に挙げたノート以外のもの（tool-docs など）
 import { createHash, createSign } from 'node:crypto';
 
 // GitHub の Issue 本文の上限（65,536 字）に、見出しとコードブロックの分を残して収まる値
@@ -30,6 +30,8 @@ export interface FeedbackTarget {
   description: string;
   /** 送り先の公開 URL。Issue に載せ、JSON の url がこれで始まればこの送り先とみなす */
   url: string;
+  /** 改名前の名前なら、いまの名前。古い版からの送信を受けるためだけに残し、送り方の説明（/llms.txt）とエラー文には出さない */
+  renamedTo?: string;
 }
 
 /**
@@ -37,11 +39,20 @@ export interface FeedbackTarget {
  * 受信箱のラベル（キーと同名。受信箱に先に作っておく）にも使う。ノートの slug は日付で始まるので重ならない
  */
 export const FEEDBACK_TARGETS: Readonly<Record<string, FeedbackTarget>> = {
+  'tool-docs': {
+    description: '人に読んでもらう文書（スライド・設計書・解説動画・PR Description）を作る環境と Claude Code のスキル（slides・design-doc・explainer・doc-rules など）',
+    url: 'https://github.com/spin-glass/tool-docs',
+  },
+  // 2026-12-23 に tool-docs へ改名。古い版の送信スクリプトはこの名前で送ってくる。題とラベルも送り手の申告のまま残す
   'tool-slides': {
-    description: 'Quarto のスライド作成環境と Claude Code のスキル（slides・design-doc など）',
+    description: 'tool-docs の改名前の名前',
     url: 'https://github.com/spin-glass/tool-slides',
+    renamedTo: 'tool-docs',
   },
 };
+
+/** いまの名前の送り先だけ（送り方の説明とエラー文に載せるもの） */
+export const CURRENT_TARGETS: readonly (readonly [string, FeedbackTarget])[] = Object.entries(FEEDBACK_TARGETS).filter(([, t]) => !t.renamedTo);
 
 // 版は Issue に1行で載せるので、コミットのハッシュ・タグ・日付などに使う文字だけを許す（バッククォートや改行を入れさせない）
 const VERSION_RE = /^[\w.\-+/:@() ]+$/;
@@ -403,7 +414,7 @@ function targetFrom(value: string): string | undefined {
   });
 }
 
-const TARGET_NAMES = Object.keys(FEEDBACK_TARGETS).join('・');
+const TARGET_NAMES = CURRENT_TARGETS.map(([key]) => key).join('・');
 
 async function handleAgent(request: Request, deps: FeedbackDeps, config: Config, f: typeof fetch, now: Date): Promise<Response> {
   if (isOn(deps.env.FEEDBACK_AGENT_DISABLED)) return json(503, false, AGENT_DISABLED_MESSAGE);

@@ -1,5 +1,5 @@
 // AI エージェント向けの送り方の文面。ノートのページ（FeedbackForm）と /llms.txt の両方で使う。
-import { AGENT_DAILY_LIMIT, FEEDBACK_TARGETS, MAX_BODY_CHARS, MAX_LOCATION_CHARS, MAX_VERSION_CHARS } from './feedback.ts';
+import { AGENT_DAILY_LIMIT, CURRENT_TARGETS, MAX_BODY_CHARS, MAX_LOCATION_CHARS, MAX_VERSION_CHARS } from './feedback.ts';
 
 const maxBody = MAX_BODY_CHARS.toLocaleString('en-US');
 
@@ -61,13 +61,13 @@ export function apiUsage(origin: string): string {
 
 /** /llms.txt に載せる、ノート以外の送り先の説明（Markdown） */
 export function targetsUsage(): string {
-  const [example] = Object.keys(FEEDBACK_TARGETS);
+  const [[example]] = CURRENT_TARGETS;
   return [
     '### ノート以外の送り先',
     '',
     '同じ API で、作者の次のツールへの不具合・改善点も送れる。`slug` の代わりに `target` を入れる。送った内容は同じく公開されない。',
     '',
-    ...Object.entries(FEEDBACK_TARGETS).map(([key, t]) => `- \`${key}\`：${t.description}（${t.url}）`),
+    ...CURRENT_TARGETS.map(([key, t]) => `- \`${key}\`：${t.description}（${t.url}）`),
     '',
     '```',
     `{"target": "${example}", "location": "<該当箇所（スキル名・ファイル名・コマンドなど）>", "version": "<使っている版（コミットのハッシュなど）>", "body": "<本文>"}`,
