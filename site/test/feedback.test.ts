@@ -397,31 +397,31 @@ describe('JSON のエンドポイント（AI エージェント用）', () => {
 describe('JSON のエンドポイント：ノート以外の送り先（target）', () => {
   const TOOL_BODY = 'lint_slides.py が、見出しに全角の括弧を含むと title-length を誤って出す。';
   const toolPayload = (over: Record<string, unknown> = {}) => ({
-    target: 'tool-slides',
+    target: 'tool-docs',
     location: 'slides スキルの lint_slides.py',
     version: '1d2b1c7',
     body: TOOL_BODY,
     ...over,
   });
 
-  test('tool-slides 宛ての Issue を作る（タイトル・対象・版・ラベル）', async () => {
-    assert.ok(Object.hasOwn(FEEDBACK_TARGETS, 'tool-slides'));
+  test('tool-docs 宛ての Issue を作る（タイトル・対象・版・ラベル）', async () => {
+    assert.ok(Object.hasOwn(FEEDBACK_TARGETS, 'tool-docs'));
     const { status, data } = await sendJson(toolPayload());
     assert.equal(status, 201);
     assert.equal(data.ok, true);
     assert.equal(created().length, 1);
     const { title, body, labels } = created()[0].body as { title: string; body: string; labels: string[] };
-    assert.equal(title, '[feedback] tool-slides');
-    assert.deepEqual(labels, ['feedback', 'tool-slides']);
-    assert.match(body, /^- 対象: tool-slides（https:\/\/github\.com\/spin-glass\/tool-slides）\n- 経路: AI（JSON）\n- 版: `1d2b1c7`\n- 送信 ID: /);
+    assert.equal(title, '[feedback] tool-docs');
+    assert.deepEqual(labels, ['feedback', 'tool-docs']);
+    assert.match(body, /^- 対象: tool-docs（https:\/\/github\.com\/spin-glass\/tool-docs）\n- 経路: AI（JSON）\n- 版: `1d2b1c7`\n- 送信 ID: /);
     assert.doesNotMatch(body, /- ノート:/);
     assert.ok(body.includes('```text\nslides スキルの lint_slides.py\n```'));
     assert.ok(body.includes('```text\n' + TOOL_BODY + '\n```'));
-    assert.deepEqual(readTrailer(body), { id: contentId('tool-slides', 'slides スキルの lint_slides.py', TOOL_BODY), via: 'agent' });
+    assert.deepEqual(readTrailer(body), { id: contentId('tool-docs', 'slides スキルの lint_slides.py', TOOL_BODY), via: 'agent' });
   });
 
   test('版と該当箇所は任意。版がなければその行を出さない', async () => {
-    assert.equal((await sendJson({ target: 'tool-slides', body: TOOL_BODY })).status, 201);
+    assert.equal((await sendJson({ target: 'tool-docs', body: TOOL_BODY })).status, 201);
     const { body } = created()[0].body as { body: string };
     assert.doesNotMatch(body, /- 版:/);
     assert.match(body, /（指定なし）/);
@@ -429,21 +429,39 @@ describe('JSON のエンドポイント：ノート以外の送り先（target�
 
   test('target の代わりに、slug や url に送り先の名前・リポジトリの URL を入れても届く', async () => {
     for (const [i, payload] of [
-      { slug: 'tool-slides', body: `${TOOL_BODY}1` },
-      { url: 'https://github.com/spin-glass/tool-slides', body: `${TOOL_BODY}2` },
-      { url: 'https://github.com/spin-glass/tool-slides/blob/main/README.md', body: `${TOOL_BODY}3` },
-      { url: 'https://github.com/spin-glass/tool-slides.git', body: `${TOOL_BODY}4` },
-      { target: ' tool-slides ', body: `${TOOL_BODY}5` },
-      { target: 'https://github.com/spin-glass/tool-slides/', body: `${TOOL_BODY}6` },
+      { slug: 'tool-docs', body: `${TOOL_BODY}1` },
+      { url: 'https://github.com/spin-glass/tool-docs', body: `${TOOL_BODY}2` },
+      { url: 'https://github.com/spin-glass/tool-docs/blob/main/README.md', body: `${TOOL_BODY}3` },
+      { url: 'https://github.com/spin-glass/tool-docs.git', body: `${TOOL_BODY}4` },
+      { target: ' tool-docs ', body: `${TOOL_BODY}5` },
+      { target: 'https://github.com/spin-glass/tool-docs/', body: `${TOOL_BODY}6` },
     ].entries()) {
       assert.equal((await sendJson(payload)).status, 201, JSON.stringify(payload));
-      assert.equal((created()[i].body as { title: string }).title, '[feedback] tool-slides');
+      assert.equal((created()[i].body as { title: string }).title, '[feedback] tool-docs');
     }
+  });
+
+  test('改名前の名前（tool-slides）と URL でも受ける。題とラベルは送り手の申告のまま', async () => {
+    for (const [i, payload] of [
+      { target: 'tool-slides', body: `${TOOL_BODY}1` },
+      { slug: 'tool-slides', body: `${TOOL_BODY}2` },
+      { url: 'https://github.com/spin-glass/tool-slides/blob/main/README.md', body: `${TOOL_BODY}3` },
+      { target: 'https://github.com/spin-glass/tool-slides.git', body: `${TOOL_BODY}4` },
+    ].entries()) {
+      assert.equal((await sendJson(payload)).status, 201, JSON.stringify(payload));
+      const { title, labels, body } = created()[i].body as { title: string; body: string; labels: string[] };
+      assert.equal(title, '[feedback] tool-slides');
+      assert.deepEqual(labels, ['feedback', 'tool-slides']);
+      assert.match(body, /^- 対象: tool-slides（https:\/\/github\.com\/spin-glass\/tool-slides）\n/);
+    }
+    assert.equal(FEEDBACK_TARGETS['tool-slides'].renamedTo, 'tool-docs');
+    // エラー文の一覧には、いまの名前だけを出す
+    assert.match((await sendJson(toolPayload({ target: 'tool-unknown' }))).data.message, /target は tool-docs のどれかにしてください/);
   });
 
   test('target があれば slug より優先する。ノートの slug だけなら今までどおりノート宛て', async () => {
     assert.equal((await sendJson(toolPayload({ slug: SLUG }))).status, 201);
-    assert.equal((created()[0].body as { title: string }).title, '[feedback] tool-slides');
+    assert.equal((created()[0].body as { title: string }).title, '[feedback] tool-docs');
     assert.equal((await sendJson(agentPayload())).status, 201);
     const note = created()[1].body as { title: string; labels: string[]; body: string };
     assert.equal(note.title, `[feedback] ${SLUG}`);
@@ -451,17 +469,17 @@ describe('JSON のエンドポイント：ノート以外の送り先（target�
     assert.match(note.body, /^- ノート: /);
   });
 
-  test('同じ本文でも、ノート宛てと tool-slides 宛ては別の送信として受ける', async () => {
-    assert.notEqual(contentId('tool-slides', '', AGENT_BODY), contentId(SLUG, '', AGENT_BODY));
+  test('同じ本文でも、ノート宛てと tool-docs 宛ては別の送信として受ける', async () => {
+    assert.notEqual(contentId('tool-docs', '', AGENT_BODY), contentId(SLUG, '', AGENT_BODY));
     assert.equal((await sendJson({ slug: SLUG, body: AGENT_BODY })).status, 201);
-    assert.equal((await sendJson({ target: 'tool-slides', body: AGENT_BODY })).status, 201);
+    assert.equal((await sendJson({ target: 'tool-docs', body: AGENT_BODY })).status, 201);
     assert.equal(created().length, 2);
   });
 
   test('同じ内容の再送は1件にまとめる（版が違っても同じ送信とみなす）', async () => {
     existing = [
       {
-        body: buildIssue({ slug: 'tool-slides', target: 'tool-slides', noteUrl: '', location: 'slides スキルの lint_slides.py', body: TOOL_BODY, id: contentId('tool-slides', 'slides スキルの lint_slides.py', TOOL_BODY), receivedAt: NOW, via: 'agent' }).body,
+        body: buildIssue({ slug: 'tool-docs', target: 'tool-docs', noteUrl: '', location: 'slides スキルの lint_slides.py', body: TOOL_BODY, id: contentId('tool-docs', 'slides スキルの lint_slides.py', TOOL_BODY), receivedAt: NOW, via: 'agent' }).body,
         created_at: '2026-10-25T01:00:00Z',
       },
     ];
@@ -485,7 +503,7 @@ describe('JSON のエンドポイント：ノート以外の送り先（target�
     for (const payload of [
       toolPayload({ target: 'tool-unknown' }),
       toolPayload({ target: '2026-10-21-ai-labeling-revision-loop' }),
-      toolPayload({ target: 'https://github.com/spin-glass/tool-slides-fork' }),
+      toolPayload({ target: 'https://github.com/spin-glass/tool-docs-fork' }),
       toolPayload({ version: '1d2b1c7`\n@someone' }),
       toolPayload({ version: 'a'.repeat(101) }),
       toolPayload({ version: '<!-- x -->' }),
@@ -497,14 +515,14 @@ describe('JSON のエンドポイント：ノート以外の送り先（target�
       assert.equal(data.ok, false);
     }
     const { data } = await sendJson(toolPayload({ target: 'tool-unknown' }));
-    assert.match(data.message, /target は tool-slides のどれかにしてください/);
+    assert.match(data.message, /target は tool-docs のどれかにしてください/);
     assert.equal(calls.length, 0);
     // 版は 100 字ちょうどまで通る
     assert.equal((await sendJson(toolPayload({ version: 'a'.repeat(100) }))).status, 201);
   });
 
-  test('フォームからの送信では tool-slides を受けない（ノートだけ）', async () => {
-    const { status } = await send(valid({ slug: 'tool-slides' }));
+  test('フォームからの送信では tool-docs を受けない（ノートだけ）', async () => {
+    const { status } = await send(valid({ slug: 'tool-docs' }));
     assert.equal(status, 400);
     assert.equal(calls.length, 0);
   });

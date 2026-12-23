@@ -92,8 +92,10 @@ describe('静的に出力したページ', () => {
     assert.match(text, /30,000 字まで/);
     // ノート以外の送り先
     assert.match(text, /### ノート以外の送り先/);
-    assert.ok(text.includes('`tool-slides`：'));
-    assert.ok(text.includes('{"target": "tool-slides"'));
+    assert.ok(text.includes('`tool-docs`：'));
+    assert.ok(text.includes('{"target": "tool-docs"'));
+    // 改名前の名前は、受けるが案内しない
+    assert.ok(!text.includes('`tool-slides`：'));
   });
 
   test('ノートのページに、フォームと AI 向けの文面（そのノートの slug 入り）がある', () => {
